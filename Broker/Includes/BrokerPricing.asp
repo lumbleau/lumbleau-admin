@@ -77,6 +77,7 @@ Function BK_LoadBrokerPrices(objConnection, strBrokerID)
 		Do While Not rs.EOF
 			If Not IsNull(rs("Price")) Then d(rs("PackageID").Value & "") = Round(CDbl(rs("Price")), 2)
 			rs.MoveNext
+			If Err.Number <> 0 Then Exit Do
 		Loop
 		rs.Close
 	End If
