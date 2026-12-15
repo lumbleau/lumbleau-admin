@@ -15,17 +15,25 @@
 '   Same as fallback    = not stored, so the broker follows future default changes
 '
 ' Stored in table BrokerPrices (Broker/admin/BrokerPrices.sql), the same table
-' /Broker/admin/Prices.asp uses. Broker/Includes/Basket.asp must call
-' ApplyBrokerPrices at the end of PackagesInitial for brokers to be charged these.
+' /Broker/admin/Prices.asp uses. Broker/Includes/BrokerPricing.asp applies
+' them (BK_BrokerPrice in BK_ItemPrice) for the order wizard and Order.asp.
 '==========================================================================
 
 Const BTP_DEFAULT_ID = "*"
 
-' Built-in prices, read from the live Broker/Includes/Basket.asp (and
-' bundlecore.asp if present) every time the tab opens, so this tab always
-' shows exactly what the broker portal charges. If a file can't be read,
-' the item shows "-" as built-in and a warning is shown.
+' Built-in prices = what the broker portal charges when no price is set here.
+' Same rule as BK_ItemPrice in Broker/Includes/BrokerPricing.asp (used by the
+' order wizard and Order.asp):
+'   textbook                -> sp_RetrieveTextbookPrices price (+ USPS shipping)
+'   "Continuing Education"  -> sp_RetrieveClassPrices, else Classes.ClassPrice, else Basket.asp price
+'   "...-Individual", "Salesperson College Equivalent Courses",
+'   "Broker Exam Passing Course - Package" -> sp_RetrieveClassPrices
+'   anything else (a course inside a package) -> $0
+'   rounded to whole dollars
+' Item IDs, class names and book titles are read from the live
+' Broker/Includes/Basket.asp (PackagesInitial).
 Dim g_BTP_BasketStatus		' "ok" | "missing" | "nofix"  (set by BTP_BuiltInPrices)
+Dim g_BTP_Shipping			' PackageID -> USPS shipping per student (textbooks)
 
 Function BTP_ReadFile(strVirtualPath)
 	Dim objFSO, strPath, objFile
@@ -44,37 +52,118 @@ Function BTP_ReadFile(strVirtualPath)
 	On Error GoTo 0
 End Function
 
-' Adds every  objPackages.Add "ID", "...Price=..."  line (not commented out) to d.
-Sub BTP_ParsePackages(strText, d)
-	Dim objRE, strLine, objM, strID, strPrice
+' PackageID -> Array(ClassName, BookTitle, ClassID, Basket.asp price) for every
+' objPackages.Add line in Basket.asp that isn't commented out.
+Function BTP_ParsePackages(strText)
+	Dim d, objRE, strLine, objM
+	Set d = CreateObject("Scripting.Dictionary")
 	Set objRE = New RegExp
 	objRE.IgnoreCase = True
 	objRE.Pattern = "^\s*objPackages\.Add\s+""([^""]+)""\s*,\s*""[^""]*?Price=(?:""\s*&\s*Format(?:Number|Currency)\s*\(\s*([0-9.]+)|([0-9.]+))"
 	For Each strLine In Split(Replace(strText, vbCr, ""), vbLf)
 		If objRE.Test(strLine) Then
 			Set objM = objRE.Execute(strLine)(0)
-			strID = objM.SubMatches(0)
-			strPrice = objM.SubMatches(1) & objM.SubMatches(2)
-			If IsNumeric(strPrice) Then d(strID) = CDbl(strPrice)
+			d(objM.SubMatches(0)) = Array(BTP_Param(strLine, "ClassName"), BTP_Param(strLine, "BookTitle"), BTP_Param(strLine, "ClassID"), objM.SubMatches(1) & objM.SubMatches(2))
 		End If
 	Next
-End Sub
+	Set BTP_ParsePackages = d
+End Function
 
-Function BTP_BuiltInPrices()
-	Dim d, strBasket
+' Value of Name=... inside a Basket.asp line (up to the next & or ")
+Function BTP_Param(strLine, strName)
+	Dim objRE, objMs
+	BTP_Param = ""
+	Set objRE = New RegExp
+	objRE.Pattern = "[""&]" & strName & "=([^&""]*)"
+	Set objMs = objRE.Execute(strLine)
+	If objMs.Count > 0 Then BTP_Param = objMs(0).SubMatches(0)
+End Function
+
+' Whole dollars, as BK_Whole does
+Function BTP_Whole(v)
+	BTP_Whole = 0
+	If IsNull(v) Or IsEmpty(v) Then Exit Function
+	v = Replace(Replace(v & "", "$", ""), ",", "")
+	If Len(v) = 0 Or Not IsNumeric(v) Then Exit Function
+	BTP_Whole = CDbl(FormatNumber(CDbl(v), 0, -1, 0, 0))
+End Function
+
+' Runs a price stored procedure; returns name -> value (or Nothing on error)
+Function BTP_StoredPrices(objConnection, strProc, strKeyField, blnGomer)
+	Dim d, cmd, rs
 	Set d = CreateObject("Scripting.Dictionary")
+	On Error Resume Next
+	Err.Clear
+	Set cmd = Server.CreateObject("ADODB.Command")
+	Set cmd.ActiveConnection = objConnection
+	cmd.CommandText = strProc
+	cmd.CommandType = 4	' adCmdStoredProc
+	If strProc = "sp_RetrieveClassPrices" Then cmd.Parameters.Append cmd.CreateParameter("@Gomer", 11, 1, 1, blnGomer)
+	Set rs = cmd.Execute()
+	If Err.Number = 0 Then
+		Do Until rs.EOF
+			If strProc = "sp_RetrieveClassPrices" Then
+				d(rs("ClassName").Value & "") = rs("ClassPrice").Value
+			Else
+				d(rs("Title").Value & "") = Array(rs("Price").Value, rs("USPSShipping").Value)
+			End If
+			rs.MoveNext
+			If Err.Number <> 0 Then Exit Do
+		Loop
+	End If
+	Set rs = Nothing
+	Set cmd = Nothing
+	Err.Clear
+	On Error GoTo 0
+	Set BTP_StoredPrices = d
+End Function
+
+Function BTP_BuiltInPrices(objConnection, strBrokerID)
+	Dim d, strBasket, objPk, k, a, b, strName, objClass, objBook, blnGomer, objRS, dbl
+	Set d = CreateObject("Scripting.Dictionary")
+	Set g_BTP_Shipping = CreateObject("Scripting.Dictionary")
 	strBasket = BTP_ReadFile("/Broker/Includes/Basket.asp")
 	If Len(strBasket) = 0 Then
 		g_BTP_BasketStatus = "missing"
-	Else
-		BTP_ParsePackages strBasket, d
-		BTP_ParsePackages BTP_ReadFile("/Broker/Includes/bundlecore.asp"), d
-		If InStr(1, strBasket, "ApplyBrokerPrices objConnection", vbTextCompare) > 0 Then
-			g_BTP_BasketStatus = "ok"
-		Else
-			g_BTP_BasketStatus = "nofix"
-		End If
+		Set BTP_BuiltInPrices = d
+		Exit Function
 	End If
+	If InStr(1, BTP_ReadFile("/Broker/Includes/BrokerPricing.asp"), "BK_BrokerPrice(", vbTextCompare) > 0 Then
+		g_BTP_BasketStatus = "ok"
+	Else
+		g_BTP_BasketStatus = "nofix"
+	End If
+
+	blnGomer = False
+	If Len(g_GomerBroker & "") > 0 Then blnGomer = (strBrokerID = g_GomerBroker & "")
+	Set objClass = BTP_StoredPrices(objConnection, "sp_RetrieveClassPrices", "ClassName", blnGomer)
+	Set objBook = BTP_StoredPrices(objConnection, "sp_RetrieveTextbookPrices", "Title", False)
+	Set objPk = BTP_ParsePackages(strBasket)
+
+	For Each k In objPk.Keys
+		a = objPk(k)
+		strName = a(0)
+		If strName = "Broker Exam Passing Course" Then strName = "Broker Exam Passing Course - Package"
+		dbl = 0
+		If Len(strName) = 0 Then
+			If objBook.Exists(a(1)) Then
+				b = objBook.Item(a(1))
+				dbl = BTP_Whole(b(0))
+				g_BTP_Shipping(k) = BTP_Whole(b(1))
+			End If
+		ElseIf strName = "Continuing Education" Then
+			If objClass.Exists(strName) Then dbl = BTP_Whole(objClass(strName))
+			If dbl = 0 And Len(a(2)) > 0 Then
+				Set objRS = RecordSetOpen(objConnection, "SELECT ClassPrice FROM Classes WHERE ClassID = " & StrToDB(a(2)), "", "", "", "")
+				If Not objRS.EOF Then dbl = BTP_Whole(objRS("ClassPrice"))
+				objRS.Close
+			End If
+			If dbl = 0 Then dbl = BTP_Whole(a(3))
+		ElseIf InStr(strName, "-Individual") > 0 Or strName = "Salesperson College Equivalent Courses" Or strName = "Broker Exam Passing Course - Package" Then
+			If objClass.Exists(strName) Then dbl = BTP_Whole(objClass(strName))
+		End If
+		d(k) = dbl
+	Next
 	Set BTP_BuiltInPrices = d
 End Function
 
@@ -203,7 +292,7 @@ Sub BT_PricesTab(objConnection)
 		Exit Sub
 	End If
 
-	Set objBase = BTP_BuiltInPrices()
+	Set objBase = BTP_BuiltInPrices(objConnection, strUserID)
 	Set objDefaults = BTP_LoadPrices(objConnection, BTP_DEFAULT_ID)
 	If blnDefault Then Set objOwn = objDefaults Else Set objOwn = BTP_LoadPrices(objConnection, strUserID)
 	Set objVisible = BP_LoadSettings(objConnection, strUserID)
@@ -295,7 +384,7 @@ Sub BT_PricesTab(objConnection)
 	If g_BTP_BasketStatus = "missing" Then
 		s = s & CreateErrorMessage("Couldn't read Broker/Includes/Basket.asp, so built-in prices can't be shown.")
 	ElseIf g_BTP_BasketStatus = "nofix" Then
-		s = s & CreateErrorMessage("<b>Prices set here are not being charged yet.</b> Broker/Includes/Basket.asp on this server doesn't call ApplyBrokerPrices, so brokers pay the built-in prices shown below.")
+		s = s & CreateErrorMessage("<b>Prices set here are not being charged yet.</b> Broker/Includes/BrokerPricing.asp on this server doesn't apply them (no BK_BrokerPrice), so brokers pay the built-in prices shown below.")
 	End If
 
 	If blnDefault Then
@@ -366,6 +455,9 @@ Sub BT_PricesTab(objConnection)
 				s = s & "<td class=""num"">" & BTP_Money(dblInherited) & "</td>"
 			Else
 				s = s & "<td class=""num src"">&mdash;</td>"
+			End If
+			If g_BTP_Shipping.Exists(k) Then
+				If g_BTP_Shipping(k) > 0 Then strSource = strSource & " &nbsp;+ " & BTP_Money(g_BTP_Shipping(k)) & " shipping"
 			End If
 			s = s & "<td class=""src"">" & strSource & "</td></tr>"
 		End If

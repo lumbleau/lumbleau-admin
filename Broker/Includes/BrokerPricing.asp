@@ -11,6 +11,9 @@
 '     Classes.ClassPrice, else the Price in PackagesInitial (Kent's rule had $0)
 '   - Any other class (a course inside a package): $0
 '   - Amounts are rounded to whole dollars, as Order.asp does.
+'   - EXCEPT: a price set in master admin (Edit Broker > Prices, table
+'     BrokerPrices) replaces all of the above for that item. This broker's own
+'     price wins over the default for all brokers ('*'). See BK_LoadBrokerPrices.
 '
 ' Packages (keys from PackagesInitial in Includes/Basket.asp):
 '   S1  carrier 1_10, choose 3 of 1_1..1_9, Principles (1_1) and Practice (1_2) required
@@ -19,7 +22,7 @@
 ' Names start with BK_ so they can't clash with Order.asp's own subs.
 '==============================================================================
 
-Dim g_objBKClassPrices, g_objBKBookPrices, g_objBKConnection
+Dim g_objBKClassPrices, g_objBKBookPrices, g_objBKConnection, g_objBKOverrides
 
 ' Loads both price lists once per request (Gomer broker gets Gomer prices).
 Sub BK_LoadPrices(objConnection)
@@ -54,7 +57,44 @@ Sub BK_LoadPrices(objConnection)
 	Loop
 	Set rs = Nothing
 	Set cmd = Nothing
+
+	Set g_objBKOverrides = BK_LoadBrokerPrices(objConnection, Session("UserID") & "")
 End Sub
+
+' Prices set in master admin (Edit Broker > Prices) for this broker:
+' PackageID -> price. Defaults ('*') first, then the broker's own, so the
+' broker's own price wins. Empty if the BrokerPrices table doesn't exist.
+Function BK_LoadBrokerPrices(objConnection, strBrokerID)
+	Dim d, rs, strSQL
+	Set d = CreateObject("Scripting.Dictionary")
+	On Error Resume Next
+	Err.Clear
+	strSQL = "SELECT PackageID, Price, CASE WHEN BrokerID = '*' THEN 0 ELSE 1 END AS IsOwn FROM BrokerPrices WHERE BrokerID = '*'"
+	If Len(strBrokerID) > 0 Then strSQL = strSQL & " OR BrokerID = " & StrToDB(strBrokerID)
+	strSQL = strSQL & " ORDER BY IsOwn"
+	Set rs = RecordSetOpen(objConnection, strSQL, "", "", "", "")
+	If Err.Number = 0 Then
+		Do While Not rs.EOF
+			If Not IsNull(rs("Price")) Then d(rs("PackageID").Value & "") = Round(CDbl(rs("Price")), 2)
+			rs.MoveNext
+		Loop
+		rs.Close
+	End If
+	Set rs = Nothing
+	Err.Clear
+	On Error GoTo 0
+	Set BK_LoadBrokerPrices = d
+End Function
+
+' True (and the price) if master admin set a price for this item.
+Function BK_BrokerPrice(strID, dblPrice)
+	BK_BrokerPrice = False
+	If Not IsObject(g_objBKOverrides) Then Exit Function
+	If g_objBKOverrides.Exists(strID) Then
+		dblPrice = g_objBKOverrides(strID)
+		BK_BrokerPrice = True
+	End If
+End Function
 
 Function BK_IsGomer()
 	BK_IsGomer = False
@@ -83,9 +123,13 @@ End Function
 
 ' Price per student
 Function BK_ItemPrice(objPackages, strID)
-	Dim strName, strTitle
+	Dim strName, strTitle, dblOverride
 	BK_ItemPrice = 0
 	If Not objPackages.Exists(strID) Then Exit Function
+	If BK_BrokerPrice(strID, dblOverride) Then
+		BK_ItemPrice = dblOverride
+		Exit Function
+	End If
 	strName = BK_ClassName(objPackages, strID)
 	If Len(strName) = 0 Then
 		strTitle = GetValueByParamName(objPackages(strID), "BookTitle") & ""
