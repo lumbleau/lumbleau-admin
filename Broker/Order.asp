@@ -98,6 +98,10 @@ Function GetOrderData(objConnection, strUserID, objBasket, objPackages, strXMLFi
                     strGroundService = 0
                 End If
 
+                ' A price set in master admin (Edit Broker > Prices) wins, the same
+                ' way BK_ItemPrice does for the order wizard. Shipping is unchanged.
+                If BK_BrokerPrice(strPackageID, dblBrokerPrice) Then strPrice = FormatNumber(dblBrokerPrice, 2, -1, 0, 0)
+
 				if not IsNumeric (strPrice) then strPrice = Replace (strPrice, ".", ",")
 				if not IsNumeric (strPrice) then strPrice = "0"
 				strPrinciplesOption = GetValueByParamName (objPackages (strPackageID), "Principles")
@@ -346,6 +350,10 @@ function OrderDataAdd (objConnection, strBrokerID, strBrokerOrderID, objBasket, 
                     End If
                     strGroundService = 0
                 End If
+
+                ' A price set in master admin (Edit Broker > Prices) wins, the same
+                ' way BK_ItemPrice does for the order wizard. Shipping is unchanged.
+                If BK_BrokerPrice(strPackageID, dblBrokerPrice) Then strPrice = FormatNumber(dblBrokerPrice, 2, -1, 0, 0)
 
 
 
