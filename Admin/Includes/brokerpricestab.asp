@@ -21,30 +21,60 @@
 
 Const BTP_DEFAULT_ID = "*"
 
-' Built-in prices = the Price= values in PackagesInitial (Broker/Includes/Basket.asp)
-' and bundlecore.asp. KEEP IN STEP WITH BASKET.ASP. An item missing here shows
-' "-" as built-in and can still be given a default or broker price.
+' Built-in prices, read from the live Broker/Includes/Basket.asp (and
+' bundlecore.asp if present) every time the tab opens, so this tab always
+' shows exactly what the broker portal charges. If a file can't be read,
+' the item shows "-" as built-in and a warning is shown.
+Dim g_BTP_BasketStatus		' "ok" | "missing" | "nofix"  (set by BTP_BuiltInPrices)
+
+Function BTP_ReadFile(strVirtualPath)
+	Dim objFSO, strPath, objFile
+	BTP_ReadFile = ""
+	On Error Resume Next
+	strPath = Server.MapPath(strVirtualPath)
+	Set objFSO = Server.CreateObject("Scripting.FileSystemObject")
+	If Err.Number = 0 Then
+		If objFSO.FileExists(strPath) Then
+			Set objFile = objFSO.OpenTextFile(strPath, 1)
+			BTP_ReadFile = objFile.ReadAll
+			objFile.Close
+		End If
+	End If
+	Err.Clear
+	On Error GoTo 0
+End Function
+
+' Adds every  objPackages.Add "ID", "...Price=..."  line (not commented out) to d.
+Sub BTP_ParsePackages(strText, d)
+	Dim objRE, strLine, objM, strID, strPrice
+	Set objRE = New RegExp
+	objRE.IgnoreCase = True
+	objRE.Pattern = "^\s*objPackages\.Add\s+""([^""]+)""\s*,\s*""[^""]*?Price=(?:""\s*&\s*Format(?:Number|Currency)\s*\(\s*([0-9.]+)|([0-9.]+))"
+	For Each strLine In Split(Replace(strText, vbCr, ""), vbLf)
+		If objRE.Test(strLine) Then
+			Set objM = objRE.Execute(strLine)(0)
+			strID = objM.SubMatches(0)
+			strPrice = objM.SubMatches(1) & objM.SubMatches(2)
+			If IsNumeric(strPrice) Then d(strID) = CDbl(strPrice)
+		End If
+	Next
+End Sub
+
 Function BTP_BuiltInPrices()
-	Dim d, i
+	Dim d, strBasket
 	Set d = CreateObject("Scripting.Dictionary")
-	For i = 1 To 9
-		d("1_" & i) = 50
-	Next
-	d("1_10") = 100
-	d("3_1") = 100
-	d("3_10") = 50
-	d("3_10i") = 50
-	For i = 2 To 9
-		d("3_" & i) = 50
-		d("3_" & i & "i") = 50
-	Next
-	For i = 1 To 10
-		d("P" & i) = 59
-	Next
-	d("CE") = 50
-	d("CEBook") = 59
-	d("PKG3") = 189
-	d("PKG5") = 299
+	strBasket = BTP_ReadFile("/Broker/Includes/Basket.asp")
+	If Len(strBasket) = 0 Then
+		g_BTP_BasketStatus = "missing"
+	Else
+		BTP_ParsePackages strBasket, d
+		BTP_ParsePackages BTP_ReadFile("/Broker/Includes/bundlecore.asp"), d
+		If InStr(1, strBasket, "ApplyBrokerPrices objConnection", vbTextCompare) > 0 Then
+			g_BTP_BasketStatus = "ok"
+		Else
+			g_BTP_BasketStatus = "nofix"
+		End If
+	End If
 	Set BTP_BuiltInPrices = d
 End Function
 
@@ -262,6 +292,11 @@ Sub BT_PricesTab(objConnection)
 
 	If Len(strMessage) > 0 Then s = s & CreateMessage(strMessage)
 	If Len(strErrors) > 0 Then s = s & CreateErrorMessage("<b>Nothing was saved.</b><ul>" & strErrors & "</ul>")
+	If g_BTP_BasketStatus = "missing" Then
+		s = s & CreateErrorMessage("Couldn't read Broker/Includes/Basket.asp, so built-in prices can't be shown.")
+	ElseIf g_BTP_BasketStatus = "nofix" Then
+		s = s & CreateErrorMessage("<b>Prices set here are not being charged yet.</b> Broker/Includes/Basket.asp on this server doesn't call ApplyBrokerPrices, so brokers pay the built-in prices shown below.")
+	End If
 
 	If blnDefault Then
 		s = s & "<p><b>Default prices for all brokers</b> &nbsp;|&nbsp; <a href=""" & BTP_H(strBrokerUrl) & """>Back to " & strName & "</a></p>" & _
